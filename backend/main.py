@@ -21,8 +21,11 @@ from models import Document
 # Initialize database tables
 Base.metadata.create_all(bind=engine)
 
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+import os
+
+pytesseract.pytesseract.tesseract_cmd = os.getenv(
+    "TESSERACT_CMD",
+    "tesseract"
 )
 
 # Create the FastAPI application
