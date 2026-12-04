@@ -2,6 +2,7 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException
 import pymupdf as fitz
 import io
+import csv
 import pandas as pd
 from io import BytesIO
 from fastapi.middleware.cors import CORSMiddleware
@@ -276,86 +277,308 @@ def classify_document(text):
 # INFORMATION EXTRACTION
 # ==========================================
 
+
+
 def extract_information(text, document_type):
 
-    extracted_data = {}
+    if document_type != "Invoice":
+        return {}
 
-    if document_type == "Invoice":
+    # Normalize text while preserving line boundaries.
+    lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
 
-        date_pattern = (
-            r"(?:"
-            r"\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}"
-            r"|"
-            r"[A-Za-z]+\s+\d{1,2},?\s+\d{4}"
-            r"|"
-            r"\d{1,2}\s+[A-Za-z]+\s+\d{4}"
-            r")"
+    date_pattern = (
+        r"(?:"
+        r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
+        r"|"
+        r"[A-Za-z]+\s+\d{1,2},?\s+\d{4}"
+        r"|"
+        r"\d{1,2}\s+[A-Za-z]+\s+\d{4}"
+        r")"
+    )
+
+    def first_match(pattern):
+        for line in lines:
+            match = re.search(pattern, line, re.IGNORECASE)
+
+            if match:
+                return match.group(1).strip()
+
+        return None
+
+    # Invoice identification.
+    invoice_number = first_match(
+        r"\binvoice\s*(?:no\.?|number|#)"
+        r"\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]*)"
+    )
+
+    # Prefer Invoice Date over generic Date or Order Date.
+    invoice_date = first_match(
+        r"\binvoice\s*date\s*[:#-]?\s*("
+        + date_pattern + r")"
+    )
+
+    if not invoice_date:
+        invoice_date = first_match(
+            r"^\s*date\s*[:#-]?\s*("
+            + date_pattern + r")"
         )
 
-        patterns = {
+    due_date = first_match(
+        r"\b(?:due\s*date|payment\s*due)"
+        r"\s*[:#-]?\s*(" + date_pattern + r")"
+    )
 
-            "invoice_number": (
-                r"(?:invoice\s*(?:no|number|#))"
-                r"\s*[:#\-]?\s*([A-Z0-9\-\/]+)"
-            ),
+    order_number = first_match(
+        r"\border\s*(?:no\.?|number|#)"
+        r"\s*[:#-]?\s*([A-Z0-9][A-Z0-9./_-]*)"
+    )
 
-            "invoice_date": (
-                r"(?:invoice\s*date|date)"
-                r"\s*[:\-]?\s*(" + date_pattern + r")"
-            ),
+    # Match currency amounts without mistaking percentages for money.
+    currency_amount = re.compile(
+        r"(?<![A-Z0-9])(?:BDT|Tk\.?|৳|\$)"
+        r"\s*[-−]?\s*(\d[\d,]*(?:\.\d{1,2})?)",
+        re.IGNORECASE
+    )
 
-            "due_date": (
-                r"(?:due\s*date|payment\s*due)"
-                r"\s*[:\-]?\s*(" + date_pattern + r")"
-            ),
+    plain_amount = re.compile(
+        r"(?<![\w.])[-−]?\s*"
+        r"(\d[\d,]*\.\d{2})(?!\s*%)"
+    )
 
-            "total_amount": (
-                r"(?:total\s*(?:amount|payable|due)|"
-                r"amount\s*due|grand\s*total)"
-                r"\s*[:\-]?\s*(?:BDT|Tk\.?|৳|\$)?\s*"
-                r"([\d,]+\.?\d*)"
-            ),
+    def amount_near_label(label_pattern, search_ahead=2):
 
-            "order_number": (
-                r"order\s*(?:no|number|#)"
-                r"\s*[:#\-]?\s*([A-Z0-9\-\/]+)"
-            ),
+        for i, line in enumerate(lines):
 
-            "subtotal": (
-                r"sub\s*total"
-                r"\s*[:\-]?\s*(?:BDT|Tk\.?|৳|\$)?\s*"
-                r"([\d,]+\.?\d*)"
-            ),
-
-            "tax": (
-                r"tax"
-                r"\s*[:\-]?\s*(?:BDT|Tk\.?|৳|\$)?\s*"
-                r"([\d,]+\.?\d*)"
-            )
-
-        }
-
-        # Extract information using regular expressions
-        for field, pattern in patterns.items():
-
-            matches = re.findall(
-                pattern,
-                text,
+            if not re.search(
+                label_pattern,
+                line,
                 re.IGNORECASE
+            ):
+                continue
+
+            # Never interpret a Tax ID as a tax amount.
+            if re.search(r"\btax\s*id\b", line, re.IGNORECASE):
+                continue
+
+            nearby_lines = lines[i:i + search_ahead + 1]
+
+            # Prefer amounts explicitly marked with currency.
+            for candidate in nearby_lines:
+
+                matches = list(
+                    currency_amount.finditer(candidate)
+                )
+
+                if matches:
+                    return matches[-1].group(1)
+
+            # Fallback for amounts without currency symbols.
+            for candidate in nearby_lines:
+
+                candidate = re.sub(
+                    r"\b\d+(?:\.\d+)?\s*%",
+                    "",
+                    candidate
+                )
+
+                matches = list(
+                    plain_amount.finditer(candidate)
+                )
+
+                if matches:
+                    return matches[-1].group(1).strip()
+
+        return None
+
+    # Financial summary.
+    subtotal = amount_near_label(
+        r"\bsub\s*total\b"
+    )
+
+    discount = amount_near_label(
+        r"\bdiscount\b"
+    )
+
+    shipping = amount_near_label(
+        r"\bshipping\b"
+    )
+
+    # Extract individual tax/VAT entries.
+    tax_breakdown = []
+
+    for i, line in enumerate(lines):
+
+        if not re.search(
+            r"\b(?:tax|vat)\b",
+            line,
+            re.IGNORECASE
+        ):
+            continue
+
+        if re.search(
+            r"\btax\s*id\b",
+            line,
+            re.IGNORECASE
+        ):
+            continue
+
+        amount = None
+
+        for candidate in lines[i:i + 3]:
+
+            matches = list(
+                currency_amount.finditer(candidate)
             )
 
-            if field == "subtotal" and matches:
+            if matches:
+                amount = matches[-1].group(1)
+                break
 
-                extracted_data[field] = matches[-1].strip()
+        if not amount:
+            continue
+
+        rate_match = re.search(
+            r"(\d+(?:\.\d+)?)\s*%",
+            line
+        )
+
+        label = re.sub(
+            r"\s+",
+            " ",
+            re.sub(
+                r"(?:BDT|Tk\.?|৳|\$).*",
+                "",
+                line,
+                flags=re.IGNORECASE
+            )
+        ).strip(" :-")
+
+        tax_breakdown.append({
+            "label": label,
+            "rate": (
+                rate_match.group(1) + "%"
+                if rate_match else None
+            ),
+            "amount": amount
+        })
+
+    # Calculate the combined tax amount.
+    if tax_breakdown:
+
+        total_tax = sum(
+            float(item["amount"].replace(",", ""))
+            for item in tax_breakdown
+        )
+
+        tax_amount = f"{total_tax:,.2f}"
+
+    else:
+        tax_amount = amount_near_label(
+            r"\btax\b"
+        )
+
+    tax_rates = list(dict.fromkeys(
+        item["rate"]
+        for item in tax_breakdown
+        if item["rate"]
+    ))
+
+    tax_rate = (
+        ", ".join(tax_rates)
+        if tax_rates else None
+    )
+
+    # Extract invoice total separately from balance due.
+    total_amount = amount_near_label(
+        r"^(?:grand\s+total|total(?:\s+"
+        r"(?:amount|payable|due))?|amount\s+due|"
+        r"net\s+payable|invoice\s+total)\b"
+    )
+
+    balance_due = amount_near_label(
+        r"^balance\s+due\b"
+    )
+
+    extracted_data = {
+        "invoice_number": invoice_number,
+        "invoice_date": invoice_date,
+        "due_date": due_date,
+        "order_number": order_number,
+        "subtotal": subtotal,
+        "discount": discount,
+        "shipping": shipping,
+        "tax_rate": tax_rate,
+        "tax": tax_amount,
+        
+        "total_amount": total_amount,
+        "balance_due": balance_due
+    }
+
+    # Validate the financial calculation.
+    def to_number(value):
+        if value is None:
+            return None
+
+        return float(value.replace(",", ""))
+
+    try:
+
+        sub = to_number(subtotal)
+        disc = to_number(discount)
+        ship = to_number(shipping)
+        tax = to_number(tax_amount)
+        total = to_number(total_amount)
+
+        if (
+            sub is not None
+            and tax is not None
+            and total is not None
+        ):
+
+            calculated_total = (
+                sub - (disc or 0) + (ship or 0) + tax
+            )
+
+            if abs(calculated_total - total) < 0.02:
+
+                extracted_data["calculation_check"] = "Passed"
+                extracted_data["extraction_warnings"] = []
 
             else:
 
-                extracted_data[field] = (
-                    matches[0].strip()
-                    if matches else None
+                extracted_data["calculation_check"] = (
+                    "Review required"
                 )
 
+                extracted_data["extraction_warnings"] = [
+                    f"Calculated total {calculated_total:,.2f} "
+                    f"differs from extracted total {total:,.2f}."
+                ]
+
+        else:
+
+            extracted_data["calculation_check"] = (
+                "Insufficient financial data"
+            )
+
+            extracted_data["extraction_warnings"] = []
+
+    except (ValueError, TypeError):
+
+        extracted_data["calculation_check"] = "Review required"
+
+        extracted_data["extraction_warnings"] = [
+            "One or more financial values could not be parsed."
+        ]
+
     return extracted_data
+
+
 
 
 
@@ -449,13 +672,59 @@ async def extract_pdf(
 
 
 
+def detect_excel_header(df, scan_rows=15):
+    """
+    Detect the most likely header row in an Excel worksheet.
+    """
+
+    best_row = None
+    best_score = 0
+
+    for index in range(min(scan_rows, len(df))):
+        row = df.iloc[index].tolist()
+
+        values = [
+            value for value in row
+            if pd.notna(value) and str(value).strip()
+        ]
+
+        if len(values) < 2:
+            continue
+
+        text_count = sum(
+            isinstance(value, str)
+            for value in values
+        )
+
+        text_ratio = text_count / len(values)
+
+        unique_count = len(set(
+            str(value).strip().lower()
+            for value in values
+        ))
+
+        unique_ratio = unique_count / len(values)
+
+        score = (
+            text_ratio * 0.6
+            + unique_ratio * 0.4
+        )
+
+        if text_ratio >= 0.5 and score > best_score:
+            best_score = score
+            best_row = index
+
+    return best_row
+
+
+
 # Excel upload and extraction endpoint
 @app.post("/documents/extract-excel")
 async def extract_excel(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
-    filename = file.filename.lower()
+    filename = (file.filename or "").lower()
 
     if not filename.endswith((".xlsx", ".xls")):
         raise HTTPException(
@@ -466,41 +735,89 @@ async def extract_excel(
     try:
         contents = await file.read()
 
-        excel_file = pd.ExcelFile(io.BytesIO(contents))
+        if not contents:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded Excel file is empty."
+            )
+
+        # Read all worksheets in one operation.
+        workbook_data = pd.read_excel(
+            io.BytesIO(contents),
+            sheet_name=None,
+            header=None
+        )
 
         sheets = []
 
-        for sheet_name in excel_file.sheet_names:
-            df = pd.read_excel(
-                excel_file,
-                sheet_name=sheet_name,
-                header=None
-            )
+        for sheet_name, df in workbook_data.items():
 
-            # Remove completely empty rows and columns
+            # Remove completely empty rows and columns.
             df = df.dropna(axis=0, how="all")
             df = df.dropna(axis=1, how="all")
 
-            # Convert empty cells to None
-            df = df.astype(object).where(pd.notna(df), None)
+            # Skip completely empty worksheets.
+            if df.empty:
+                continue
+
+            # Detect the most likely header row.
+            header_index = detect_excel_header(df)
+
+            if header_index is not None:
+
+                headers = df.iloc[header_index].tolist()
+
+                columns = [
+                    str(value).strip()
+                    if pd.notna(value) and str(value).strip()
+                    else f"Column {i + 1}"
+                    for i, value in enumerate(headers)
+                ]
+
+                # Extract rows after the header.
+                data_df = df.iloc[header_index + 1:].copy()
+
+            else:
+                # Use generic column names if no header is detected.
+                columns = [
+                    f"Column {i + 1}"
+                    for i in range(df.shape[1])
+                ]
+
+                data_df = df.copy()
+
+            # Remove any remaining completely empty data rows.
+            data_df = data_df.dropna(axis=0, how="all")
+
+            # Convert NaN values to None.
+            data_df = data_df.astype(object).where(
+                pd.notna(data_df), None
+            )
 
             sheets.append({
                 "sheet_name": sheet_name,
-                "columns": [
-                    f"Column {i + 1}" for i in range(df.shape[1])
-                ],
-                "data": df.values.tolist()
+                "columns": columns,
+                "row_count": len(data_df),
+                "column_count": len(columns),
+                "data": data_df.values.tolist()
             })
 
-        # Save extracted document to database
+        # Prepare database records.
+        extracted_json = json.dumps(
+            {"sheets": sheets},
+            default=str
+        )
+
+        extracted_text = json.dumps(
+            sheets,
+            default=str
+        )
+
         new_document = Document(
             filename=file.filename,
             document_type="Excel Spreadsheet",
-            extracted_information=json.dumps(
-                {"sheets": sheets},
-                default=str
-            ),
-            extracted_text=json.dumps(sheets, default=str)
+            extracted_information=extracted_json,
+            extracted_text=extracted_text
         )
 
         db.add(new_document)
@@ -517,6 +834,7 @@ async def extract_excel(
 
     except Exception as e:
         db.rollback()
+
         raise HTTPException(
             status_code=400,
             detail=f"Excel processing failed: {str(e)}"
@@ -529,13 +847,17 @@ async def extract_excel(
 
 
 
+
+
 # CSV upload and extraction endpoint
 @app.post("/documents/extract-csv")
 async def extract_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
-    if not file.filename.lower().endswith(".csv"):
+    filename = (file.filename or "").lower()
+
+    if not filename.endswith(".csv"):
         raise HTTPException(
             status_code=400,
             detail="Only CSV files are supported."
@@ -547,32 +869,83 @@ async def extract_csv(
         if not contents:
             raise HTTPException(
                 status_code=400,
-                detail="The uploaded file is empty."
+                detail="The uploaded CSV file is empty."
             )
 
-        # Read CSV data
-        dataframe = pd.read_csv(BytesIO(contents))
+        # Detect file encoding.
+        try:
+            decoded_text = contents.decode("utf-8-sig")
+            encoding = "utf-8-sig"
 
-        # Clean missing values
+        except UnicodeDecodeError:
+            try:
+                decoded_text = contents.decode("cp1252")
+                encoding = "cp1252"
+
+            except UnicodeDecodeError:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unsupported CSV encoding."
+                )
+
+        # Detect the CSV delimiter from a sample.
+        sample = decoded_text[:65536]
+
+        try:
+            dialect = csv.Sniffer().sniff(
+                sample,
+                delimiters=",;\t|"
+            )
+            delimiter = dialect.delimiter
+
+        except csv.Error:
+            delimiter = ","
+
+        # Use pandas' C parser for faster processing.
+        dataframe = pd.read_csv(
+            BytesIO(contents),
+            sep=delimiter,
+            encoding=encoding,
+            low_memory=False
+        )
+
+        # Remove completely empty rows and columns.
+        dataframe = dataframe.dropna(
+            axis=0,
+            how="all"
+        )
+
+        dataframe = dataframe.dropna(
+            axis=1,
+            how="all"
+        )
+
+        # Convert missing values to None.
         dataframe = dataframe.astype(object).where(
             pd.notna(dataframe), None
         )
 
-        # Extract only the first 20 rows for preview
+        # Extract the first 20 rows for preview.
         preview = dataframe.head(20).to_dict(
             orient="records"
         )
 
-        # Prepare response data
+        # Prepare response data.
         extracted_information = {
             "total_rows": len(dataframe),
             "total_columns": len(dataframe.columns),
-            "columns": list(dataframe.columns),
+            "columns": [
+                str(column)
+                for column in dataframe.columns
+            ],
             "preview_rows": len(preview),
+            "delimiter": (
+                "Tab" if delimiter == "\t" else delimiter
+            ),
             "data": preview
         }
 
-        # Save document to database
+        # Save document to database.
         new_document = Document(
             filename=file.filename,
             document_type="CSV Spreadsheet",
@@ -580,10 +953,7 @@ async def extract_csv(
                 extracted_information,
                 default=str
             ),
-            extracted_text=contents.decode(
-                "utf-8-sig",
-                errors="replace"
-            )
+            extracted_text=decoded_text
         )
 
         db.add(new_document)
@@ -600,6 +970,7 @@ async def extract_csv(
 
     except Exception as e:
         db.rollback()
+
         raise HTTPException(
             status_code=400,
             detail=f"CSV processing failed: {str(e)}"
@@ -607,6 +978,7 @@ async def extract_csv(
 
     finally:
         await file.close()
+
 
 
 
